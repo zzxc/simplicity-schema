@@ -640,6 +640,68 @@ comment: "Aggregated user order statistics"
     }
   });
 
+  it('parses view options', () => {
+    const yaml = `
+name: secure_view
+query: SELECT 1
+options:
+  security_barrier: true
+  check_option: cascaded
+`;
+    const result = parseView(yaml);
+    expect(result.materialized).toBeUndefined();
+    if (!result.materialized) {
+      expect(result.options).toEqual({ security_barrier: true, check_option: 'cascaded' });
+    }
+  });
+
+  it('omits options when not specified', () => {
+    const yaml = `
+name: simple_view
+query: SELECT 1
+`;
+    const result = parseView(yaml);
+    if (!result.materialized) {
+      expect(result.options).toBeUndefined();
+    }
+  });
+
+  it('parses view with triggers', () => {
+    const yaml = `
+name: user_view
+query: SELECT id, email FROM users
+triggers:
+  - name: trg_update
+    timing: INSTEAD OF
+    events: [UPDATE]
+    function: handle_update
+    for_each: ROW
+`;
+    const result = parseView(yaml);
+    expect(result.materialized).toBeUndefined();
+    if (!result.materialized) {
+      expect(result.triggers).toHaveLength(1);
+      expect(result.triggers![0]).toEqual({
+        name: 'trg_update',
+        timing: 'INSTEAD OF',
+        events: ['UPDATE'],
+        function: 'handle_update',
+        for_each: 'ROW',
+      });
+    }
+  });
+
+  it('parses view without triggers (backward compatible)', () => {
+    const yaml = `
+name: simple_view
+query: SELECT 1
+`;
+    const result = parseView(yaml);
+    if (!result.materialized) {
+      expect(result.triggers).toBeUndefined();
+    }
+  });
+
   it('throws if name or query is missing', () => {
     expect(() => parseView('query: "SELECT 1"')).toThrow(/name/i);
     expect(() => parseView('name: v')).toThrow(/query/i);

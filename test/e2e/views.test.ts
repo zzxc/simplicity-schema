@@ -404,6 +404,199 @@ query: |
     expect(columns).toContain('total_amount');
   });
 
+  it('creates a view with security_barrier option', async () => {
+    ctx = await useTestProject(DATABASE_URL);
+    const s = ctx.schema;
+
+    writeSchema(ctx.dir, {
+      'tables/users.yaml': `
+table: users
+columns:
+  - name: id
+    type: serial
+    primary_key: true
+  - name: email
+    type: text
+`,
+      'views/active_users.yaml': `
+name: active_users
+query: |
+  SELECT id, email FROM "${s}".users
+options:
+  security_barrier: true
+`,
+    });
+
+    await runMigration(ctx);
+
+    const result = await queryDb(
+      ctx,
+      `SELECT c.reloptions
+       FROM pg_class c
+       JOIN pg_namespace n ON c.relnamespace = n.oid
+       WHERE c.relname = 'active_users' AND n.nspname = $1 AND c.relkind = 'v'`,
+      [s],
+    );
+    expect(result.rowCount).toBe(1);
+    expect(result.rows[0].reloptions).toContain('security_barrier=true');
+  });
+
+  it('creates a view without options (no WITH clause)', async () => {
+    ctx = await useTestProject(DATABASE_URL);
+    const s = ctx.schema;
+
+    writeSchema(ctx.dir, {
+      'tables/users.yaml': `
+table: users
+columns:
+  - name: id
+    type: serial
+    primary_key: true
+  - name: email
+    type: text
+`,
+      'views/active_users.yaml': `
+name: active_users
+query: |
+  SELECT id, email FROM "${s}".users
+`,
+    });
+
+    await runMigration(ctx);
+
+    const result = await queryDb(
+      ctx,
+      `SELECT c.reloptions
+       FROM pg_class c
+       JOIN pg_namespace n ON c.relnamespace = n.oid
+       WHERE c.relname = 'active_users' AND n.nspname = $1 AND c.relkind = 'v'`,
+      [s],
+    );
+    expect(result.rowCount).toBe(1);
+    expect(result.rows[0].reloptions).toBeNull();
+  });
+
+  it('creates a view with an INSTEAD OF trigger', async () => {
+    ctx = await useTestProject(DATABASE_URL);
+    const s = ctx.schema;
+
+    writeSchema(ctx.dir, {
+      'tables/users.yaml': `
+table: users
+columns:
+  - name: id
+    type: serial
+    primary_key: true
+  - name: email
+    type: text
+  - name: name
+    type: text
+`,
+      'functions/trg_update_users.yaml': `
+name: trg_update_users
+language: plpgsql
+returns: trigger
+body: |
+  BEGIN
+    UPDATE "${s}".users SET email = NEW.email, name = NEW.name WHERE id = OLD.id;
+    RETURN NEW;
+  END;
+`,
+      'views/user_view.yaml': `
+name: user_view
+query: |
+  SELECT id, email, name FROM "${s}".users
+options:
+  security_barrier: true
+triggers:
+  - name: _datric_trg_update_user_view
+    timing: INSTEAD OF
+    events: [UPDATE]
+    function: trg_update_users
+    for_each: ROW
+`,
+    });
+
+    await runMigration(ctx);
+
+    // Verify the trigger exists on the view
+    const result = await queryDb(
+      ctx,
+      `SELECT t.tgname AS name,
+              CASE WHEN (t.tgtype & 64) != 0 THEN 'INSTEAD OF' ELSE 'OTHER' END AS timing
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relname = 'user_view' AND n.nspname = $1 AND NOT t.tgisinternal`,
+      [s],
+    );
+    expect(result.rowCount).toBe(1);
+    expect(result.rows[0].name).toBe('_datric_trg_update_user_view');
+    expect(result.rows[0].timing).toBe('INSTEAD OF');
+
+    // Verify the trigger actually works — insert data and update through the view
+    await queryDb(ctx, `INSERT INTO "${s}".users (email, name) VALUES ('alice@test.com', 'Alice')`);
+    await queryDb(ctx, `UPDATE "${s}".user_view SET name = 'Alice Updated' WHERE email = 'alice@test.com'`);
+    const updated = await queryDb(ctx, `SELECT name FROM "${s}".users WHERE email = 'alice@test.com'`);
+    expect(updated.rows[0].name).toBe('Alice Updated');
+  });
+
+  it('is idempotent: second migration preserves trigger', async () => {
+    ctx = await useTestProject(DATABASE_URL);
+    const s = ctx.schema;
+
+    writeSchema(ctx.dir, {
+      'tables/users.yaml': `
+table: users
+columns:
+  - name: id
+    type: serial
+    primary_key: true
+  - name: email
+    type: text
+`,
+      'functions/trg_update_users.yaml': `
+name: trg_update_users
+language: plpgsql
+returns: trigger
+body: |
+  BEGIN
+    UPDATE "${s}".users SET email = NEW.email WHERE id = OLD.id;
+    RETURN NEW;
+  END;
+`,
+      'views/user_view.yaml': `
+name: user_view
+query: |
+  SELECT id, email FROM "${s}".users
+triggers:
+  - name: _datric_trg_update
+    timing: INSTEAD OF
+    events: [UPDATE]
+    function: trg_update_users
+    for_each: ROW
+`,
+    });
+
+    // First migration
+    await runMigration(ctx);
+
+    // Second migration — should succeed without errors
+    await runMigration(ctx);
+
+    // Verify exactly one trigger still exists
+    const result = await queryDb(
+      ctx,
+      `SELECT count(*) AS cnt
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relname = 'user_view' AND n.nspname = $1 AND NOT t.tgisinternal`,
+      [s],
+    );
+    expect(Number(result.rows[0].cnt)).toBe(1);
+  });
+
   it('verifies materialized view data with rows', async () => {
     ctx = await useTestProject(DATABASE_URL);
     const s = ctx.schema;

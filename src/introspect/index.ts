@@ -178,16 +178,41 @@ function parseArgList(arglist: string): FunctionArg[] {
 /** Get all regular views in a schema. */
 export async function getExistingViews(client: Client, schema: string): Promise<ViewSchema[]> {
   const result = await client.query(
-    `SELECT viewname AS name, definition AS query
-     FROM pg_catalog.pg_views
-     WHERE schemaname = $1
-     ORDER BY viewname`,
+    `SELECT v.viewname AS name, v.definition AS query,
+            c.reloptions AS options
+     FROM pg_catalog.pg_views v
+     JOIN pg_catalog.pg_class c ON c.relname = v.viewname
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = v.schemaname
+     WHERE v.schemaname = $1 AND c.relkind = 'v'
+     ORDER BY v.viewname`,
     [schema],
   );
-  return result.rows.map((r: { name: string; query: string }) => ({
-    name: r.name,
-    query: r.query.trim(),
-  }));
+  const views: ViewSchema[] = [];
+  for (const r of result.rows) {
+    const view: ViewSchema = {
+      name: r.name as string,
+      query: (r.query as string).trim(),
+    };
+    // Parse reloptions like ['security_barrier=true', 'check_option=cascaded']
+    const reloptions = r.options as string[] | null;
+    if (reloptions && reloptions.length > 0) {
+      const opts: Record<string, string | boolean> = {};
+      for (const opt of reloptions) {
+        const eqIdx = opt.indexOf('=');
+        if (eqIdx > 0) {
+          const key = opt.substring(0, eqIdx);
+          const val = opt.substring(eqIdx + 1);
+          opts[key] = val === 'true' ? true : val === 'false' ? false : val;
+        }
+      }
+      if (Object.keys(opts).length > 0) view.options = opts;
+    }
+    // Fetch triggers for this view
+    const triggers = await getViewTriggers(client, r.name as string, schema);
+    if (triggers.length > 0) view.triggers = triggers;
+    views.push(view);
+  }
+  return views;
 }
 
 /** Get all materialized views in a schema. */
@@ -613,6 +638,59 @@ async function getTriggers(client: Client, table: string, schema: string): Promi
       timing: r.timing as TriggerTiming,
       events,
       function: r.function_name as string,
+      for_each: r.for_each as TriggerForEach,
+    };
+    if (r.when_clause) trigger.when = r.when_clause as string;
+    return trigger;
+  });
+}
+
+async function getViewTriggers(client: Client, viewName: string, schema: string): Promise<TriggerDef[]> {
+  const result = await client.query(
+    `SELECT
+       t.tgname AS name,
+       CASE
+         WHEN (t.tgtype & 2) != 0 THEN 'BEFORE'
+         WHEN (t.tgtype & 64) != 0 THEN 'INSTEAD OF'
+         ELSE 'AFTER'
+       END AS timing,
+       CASE WHEN (t.tgtype & 4) != 0 THEN true ELSE false END AS on_insert,
+       CASE WHEN (t.tgtype & 8) != 0 THEN true ELSE false END AS on_delete,
+       CASE WHEN (t.tgtype & 16) != 0 THEN true ELSE false END AS on_update,
+       CASE WHEN (t.tgtype & 32) != 0 THEN true ELSE false END AS on_truncate,
+       CASE WHEN (t.tgtype & 1) != 0 THEN 'ROW' ELSE 'STATEMENT' END AS for_each,
+       p.proname AS function_name,
+       fn.nspname AS function_schema,
+       pg_get_expr(t.tgqual, t.tgrelid) AS when_clause
+     FROM pg_catalog.pg_trigger t
+     JOIN pg_catalog.pg_class cls ON cls.oid = t.tgrelid
+     JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace
+     JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+     JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
+     WHERE cls.relname = $1
+       AND ns.nspname = $2
+       AND NOT t.tgisinternal
+     ORDER BY t.tgname`,
+    [viewName, schema],
+  );
+
+  return result.rows.map((r: Record<string, unknown>) => {
+    const events: TriggerEvent[] = [];
+    if (r.on_insert) events.push('INSERT');
+    if (r.on_update) events.push('UPDATE');
+    if (r.on_delete) events.push('DELETE');
+    if (r.on_truncate) events.push('TRUNCATE');
+
+    // Include schema qualification if function is in a different schema
+    const fnName = r.function_name as string;
+    const fnSchema = r.function_schema as string;
+    const qualifiedFn = fnSchema !== schema ? `"${fnSchema}"."${fnName}"` : fnName;
+
+    const trigger: TriggerDef = {
+      name: r.name as string,
+      timing: r.timing as TriggerTiming,
+      events,
+      function: qualifiedFn,
       for_each: r.for_each as TriggerForEach,
     };
     if (r.when_clause) trigger.when = r.when_clause as string;

@@ -1487,11 +1487,12 @@ function diffViews(desired: ViewSchema[], actual: Map<string, ViewSchema>, pgSch
   const ops: Operation[] = [];
 
   for (const view of desired) {
+    const withClause = formatViewOptions(view.options);
     ops.push({
       type: 'create_view',
       phase: 9,
       objectName: view.name,
-      sql: `CREATE OR REPLACE VIEW "${pgSchema}"."${view.name}" AS ${view.query}`,
+      sql: `CREATE OR REPLACE VIEW "${pgSchema}"."${view.name}"${withClause} AS ${view.query}`,
       destructive: false,
     });
 
@@ -1517,6 +1518,14 @@ function diffViews(desired: ViewSchema[], actual: Map<string, ViewSchema>, pgSch
         });
       }
     }
+
+    // View triggers (INSTEAD OF triggers for updatable views)
+    if (view.triggers) {
+      const existingView = actual.get(view.name);
+      const existingTriggers = existingView?.triggers || [];
+      const triggerOps = diffTriggers(view.name, view.triggers, existingTriggers, pgSchema);
+      ops.push(...triggerOps);
+    }
   }
 
   // Drop views not in desired
@@ -1534,6 +1543,12 @@ function diffViews(desired: ViewSchema[], actual: Map<string, ViewSchema>, pgSch
   }
 
   return ops;
+}
+
+function formatViewOptions(options?: Record<string, string | boolean>): string {
+  if (!options || Object.keys(options).length === 0) return '';
+  const parts = Object.entries(options).map(([k, v]) => `${k} = ${v}`);
+  return ` WITH (${parts.join(', ')})`;
 }
 
 // ─── Materialized Views ────────────────────────────────────────

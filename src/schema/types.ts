@@ -202,6 +202,8 @@ export interface ViewSchema {
   name: string;
   materialized?: false;
   query: string;
+  options?: Record<string, string | boolean>;
+  triggers?: TriggerDef[];
   grants?: GrantDef[];
   comment?: string;
 }
